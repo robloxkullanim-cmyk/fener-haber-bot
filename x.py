@@ -2,7 +2,10 @@ import os
 import re
 import time
 import json
+import html
+import tempfile
 import threading
+import requests
 import feedparser
 import telebot
 from flask import Flask
@@ -47,21 +50,68 @@ def save_seen():
         print("SAVE SEEN ERR:", e)
 
 
-def clean_html(text: str) -> str:
-    text = re.sub(r"<br\s*/?>", "\n", text or "", flags=re.I)
+def clean_text(raw: str) -> str:
+    text = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"https?://\S+", "", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def fix_link(url: str) -> str:
-    if not url:
-        return ""
-    return (
-        url.replace("https://x.com/", "https://fixupx.com/")
-        .replace("http://x.com/", "https://fixupx.com/")
-        .replace("https://twitter.com/", "https://fixupx.com/")
-        .replace("http://twitter.com/", "https://fixupx.com/")
-    )
+def extract_media_url(entry) -> tuple[str, str]:
+    candidates = []
+
+    for link_obj in entry.get("links", []) or []:
+        href = (link_obj.get("href") or "").strip()
+        mime = (link_obj.get("type") or "").lower()
+        if href:
+            candidates.append((href, mime))
+
+    raw_blobs = [
+        entry.get("summary", "") or "",
+        entry.get("description", "") or "",
+    ]
+    for blob in raw_blobs:
+        for src in re.findall(r'<(?:img|video|source)[^>]+src=["\']([^"\']+)["\']', blob, flags=re.I):
+            candidates.append((html.unescape(src.strip()), ""))
+
+    for url, mime in candidates:
+        low = url.lower()
+        if ".mp4" in low or "video" in mime:
+            return "video", url
+        if any(ext in low for ext in (".jpg", ".jpeg", ".png", ".webp")) or "image" in mime:
+            return "photo", url
+
+    return "", ""
+
+
+def send_media_or_text(target, text: str, entry):
+    media_type, media_url = extract_media_url(entry)
+
+    if media_type and media_url:
+        try:
+            resp = requests.get(media_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            if resp.status_code == 200 and resp.content:
+                suffix = ".mp4" if media_type == "video" else ".jpg"
+                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                    tmp.write(resp.content)
+                    tmp_path = tmp.name
+
+                try:
+                    with open(tmp_path, "rb") as f:
+                        if media_type == "video":
+                            bot.send_video(target, f, caption=text[:1024] if text else None)
+                        else:
+                            bot.send_photo(target, f, caption=text[:1024] if text else None)
+                    return
+                finally:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+        except Exception as e:
+            print("MEDIA SEND ERR:", e)
+
+    if text:
+        bot.send_message(target, text[:4000], disable_web_page_preview=True)
 
 
 def send_entry(entry):
@@ -74,16 +124,9 @@ def send_entry(entry):
             return
         seen_ids.add(uid)
 
-    title = clean_html(entry.get("title", ""))
-    creator = clean_html(entry.get("author", ""))
-    link = fix_link(entry.get("link", ""))
-
-    header = f"<b>{creator}</b>\n" if creator else ""
-    body = f"{header}{title}".strip()
-    msg = f"{body}\n\n{link}".strip() if link else body
-
+    text = clean_text(entry.get("title") or entry.get("summary") or "")
     target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-    bot.send_message(target, msg[:4000], disable_web_page_preview=False)
+    send_media_or_text(target, text, entry)
     save_seen()
 
 
@@ -131,14 +174,9 @@ def handle_test(message):
             bot.reply_to(message, "Feed boş döndü.")
             return
         entry = feed.entries[0]
-        title = clean_html(entry.get("title", ""))
-        link = fix_link(entry.get("link", ""))
+        text = clean_text(entry.get("title") or entry.get("summary") or "")
         target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-        bot.send_message(
-            target,
-            f"<b>[TEST]</b> {title}\n\n{link}".strip(),
-            disable_web_page_preview=False,
-        )
+        send_media_or_text(target, text, entry)
         bot.reply_to(message, "Test mesajı kanala gönderildi.")
     except Exception as e:
         bot.reply_to(message, f"Hata: {e}")

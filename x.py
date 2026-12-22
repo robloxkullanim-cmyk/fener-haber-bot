@@ -58,6 +58,19 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def log_entry_debug(entry):
+    try:
+        links_info = [
+            (l.get("rel"), l.get("type"), l.get("href"))
+            for l in (entry.get("links") or [])
+        ]
+        print("DEBUG TITLE:", repr(entry.get("title", "")[:120]))
+        print("DEBUG LINKS:", links_info)
+        print("DEBUG SUMMARY:", repr((entry.get("summary") or "")[:400]))
+    except Exception as e:
+        print("DEBUG ERR:", e)
+
+
 def extract_media_url(entry) -> tuple[str, str]:
     candidates = []
 
@@ -67,6 +80,12 @@ def extract_media_url(entry) -> tuple[str, str]:
         if href:
             candidates.append((href, mime))
 
+    for media_obj in entry.get("media_content", []) or []:
+        url = (media_obj.get("url") or "").strip()
+        mime = (media_obj.get("type") or "").lower()
+        if url:
+            candidates.append((url, mime))
+
     raw_blobs = [
         entry.get("summary", "") or "",
         entry.get("description", "") or "",
@@ -74,6 +93,10 @@ def extract_media_url(entry) -> tuple[str, str]:
     for blob in raw_blobs:
         for src in re.findall(r'<(?:img|video|source)[^>]+src=["\']([^"\']+)["\']', blob, flags=re.I):
             candidates.append((html.unescape(src.strip()), ""))
+        for u in re.findall(r'https?://[^\s"\'<>]+', html.unescape(blob)):
+            low = u.lower()
+            if any(ext in low for ext in (".mp4", ".jpg", ".jpeg", ".png", ".webp")):
+                candidates.append((u, ""))
 
     for url, mime in candidates:
         low = url.lower()
@@ -86,11 +109,14 @@ def extract_media_url(entry) -> tuple[str, str]:
 
 
 def send_media_or_text(target, text: str, entry):
+    log_entry_debug(entry)
     media_type, media_url = extract_media_url(entry)
+    print("EXTRACTED MEDIA:", media_type, media_url)
 
     if media_type and media_url:
         try:
-            resp = requests.get(media_url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            resp = requests.get(media_url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
+            print("MEDIA DOWNLOAD STATUS:", resp.status_code, "BYTES:", len(resp.content))
             if resp.status_code == 200 and resp.content:
                 suffix = ".mp4" if media_type == "video" else ".jpg"
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:

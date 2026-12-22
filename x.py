@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 import requests
 import feedparser
 import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
 from flask import Flask
 
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
@@ -39,6 +40,30 @@ def is_admin(user_id) -> bool:
     uid = str(user_id).strip()
     with lock:
         return uid == OWNER_ID or uid in admin_ids
+
+
+def build_main_menu() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("🔄 Şimdi Tara", callback_data="act_tara"),
+        InlineKeyboardButton("📰 Son Haberler", callback_data="act_liste"),
+    )
+    kb.add(
+        InlineKeyboardButton("📊 Durum", callback_data="act_durum"),
+        InlineKeyboardButton("🧪 Test Gönder", callback_data="act_test"),
+    )
+    kb.add(
+        InlineKeyboardButton("👥 Adminler", callback_data="act_adminler"),
+        InlineKeyboardButton("🗑️ Geçmişi Sil", callback_data="act_gecmis_sil"),
+    )
+    kb.add(
+        InlineKeyboardButton("➕ Admin Ekle", callback_data="help_admin_ekle"),
+        InlineKeyboardButton("➖ Admin Sil", callback_data="help_admin_sil"),
+    )
+    kb.add(
+        InlineKeyboardButton("📢 Duyuru Gönder", callback_data="help_duyuru"),
+    )
+    return kb
 
 
 def load_state():
@@ -125,13 +150,24 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def format_bold_html(text: str, max_len: int) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    overhead = len("<b></b>")
+    escaped = html.escape(cleaned)
+    while len(escaped) + overhead > max_len and len(cleaned) > 1:
+        cleaned = cleaned[:-1].rstrip()
+        escaped = html.escape(cleaned)
+    return f"<b>{escaped}</b>"
+
+
 def find_media_in_text_blob(blob: str) -> tuple[str, str]:
     if not blob:
         return "", ""
     decoded = html.unescape(blob).replace("\\/", "/")
     urls = re.findall(r'https?://[^\s"\'<>\\]+', decoded)
 
-    # 1. Önce doğrudan indirilebilir video (.mp4) ara
     for u in urls:
         clean_u = u.rstrip(").,;")
         low = clean_u.lower()
@@ -143,13 +179,11 @@ def find_media_in_text_blob(blob: str) -> tuple[str, str]:
         if ".mp4" in u.lower():
             return "video", u
 
-    # .m3u8 varsa logda görünebilmesi için kaydet ama doğrudan indirmede sorun çıkarsa fotoğrafa düş
     for u in urls:
         clean_u = u.rstrip(").,;")
         if ".m3u8" in clean_u.lower():
             print("FOUND HLS STREAM (NOT DIRECT MP4):", clean_u)
 
-    # 2. Sonra doğrudan fotoğraf URL'si ara
     for u in urls:
         clean_u = u.rstrip(").,;")
         low = clean_u.lower()
@@ -221,6 +255,9 @@ def send_media_or_text(target, text: str, entry, track_history: bool = True):
     media_type, media_url = extract_media_url(entry)
     print("EXTRACTED MEDIA:", media_type, media_url)
 
+    caption_html = format_bold_html(text, 1024) if text else None
+    msg_html = format_bold_html(text, 4000) if text else ""
+
     sent = False
     if media_type and media_url:
         try:
@@ -237,9 +274,9 @@ def send_media_or_text(target, text: str, entry, track_history: bool = True):
                 try:
                     with open(tmp_path, "rb") as f:
                         if is_vid:
-                            bot.send_video(target, f, caption=text[:1024] if text else None)
+                            bot.send_video(target, f, caption=caption_html)
                         else:
-                            bot.send_photo(target, f, caption=text[:1024] if text else None)
+                            bot.send_photo(target, f, caption=caption_html)
                     sent = True
                 finally:
                     if os.path.exists(tmp_path):
@@ -247,8 +284,8 @@ def send_media_or_text(target, text: str, entry, track_history: bool = True):
         except Exception as e:
             print("MEDIA SEND ERR:", e)
 
-    if not sent and text:
-        bot.send_message(target, text[:4000], disable_web_page_preview=True)
+    if not sent and msg_html:
+        bot.send_message(target, msg_html, disable_web_page_preview=True)
         sent = True
 
     if sent and track_history:
@@ -307,10 +344,119 @@ def poll_loop(bootstrap_only_if_empty=True):
         poll_once()
 
 
+def format_status_text() -> str:
+    with lock:
+        a_count = len(admin_ids)
+        s_count = len(seen_ids)
+        last_item = sent_history[-1] if sent_history else None
+    last_str = f"[{last_item['time']}] {last_item['title']}" if last_item else "Henüz yok"
+    return (
+        "<b>Bot Durumu:</b>\n"
+        f"• Tarama Aralığı: <code>{POLL_INTERVAL}s</code>\n"
+        f"• Kaynak Sayısı: <code>{len(RSS_URLS)}</code>\n"
+        f"• Admin Sayısı: <code>{a_count}</code>\n"
+        f"• Görülen Kayıt: <code>{s_count}</code>\n"
+        f"• Son Haber: {html.escape(last_str)}"
+    )
+
+
+def format_history_text() -> str:
+    with lock:
+        items = list(sent_history[-15:])
+    if not items:
+        return "Henüz kayıtlı gönderilmiş haber yok."
+    lines = ["<b>Son Gönderilen Haberler:</b>"]
+    for idx, item in enumerate(reversed(items), start=1):
+        t = html.escape(item.get("time", ""))
+        title = html.escape(item.get("title", ""))
+        link = (item.get("link") or "").strip()
+        if link.startswith("http"):
+            lines.append(f"{idx}. [{t}] {title}\n{html.escape(link)}")
+        else:
+            lines.append(f"{idx}. [{t}] {title}")
+    return "\n\n".join(lines)[:4000]
+
+
+def format_admins_text() -> str:
+    with lock:
+        items = sorted(admin_ids)
+    lines = ["<b>Kayıtlı Adminler:</b>"]
+    for idx, aid in enumerate(items, start=1):
+        tag = " (Ana)" if aid == OWNER_ID else ""
+        lines.append(f"{idx}. <code>{html.escape(aid)}</code>{tag}")
+    return "\n".join(lines)
+
+
+def run_test_send() -> str:
+    feed = feedparser.parse(RSS_URLS[0])
+    if not feed.entries:
+        return "Feed boş döndü."
+    entry = feed.entries[0]
+    text = clean_text(entry.get("title") or entry.get("summary") or "")
+    target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
+    send_media_or_text(target, text, entry, track_history=True)
+    save_state()
+    return "Test mesajı kanala gönderildi."
+
+
 @app.route("/")
 @app.route("/health")
 def health():
     return "ok", 200
+
+
+@bot.message_handler(commands=["start", "menu"])
+def handle_menu(message):
+    if not is_admin(message.from_user.id):
+        return
+    bot.reply_to(message, "<b>Kontrol Menüsü:</b>", reply_markup=build_main_menu())
+
+
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback(call):
+    if not is_admin(call.from_user.id):
+        bot.answer_callback_query(call.id)
+        return
+
+    data = call.data or ""
+    try:
+        if data == "act_tara":
+            added = poll_once()
+            bot.answer_callback_query(call.id, "Tarama bitti.")
+            bot.send_message(call.message.chat.id, f"Tarama tamamlandı. Yeni gönderilen haber: <b>{added}</b>", reply_markup=build_main_menu())
+        elif data == "act_liste":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_history_text(), disable_web_page_preview=True, reply_markup=build_main_menu())
+        elif data == "act_durum":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_status_text(), reply_markup=build_main_menu())
+        elif data == "act_test":
+            res = run_test_send()
+            bot.answer_callback_query(call.id, "Test tamamlandı.")
+            bot.send_message(call.message.chat.id, html.escape(res), reply_markup=build_main_menu())
+        elif data == "act_adminler":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_admins_text(), reply_markup=build_main_menu())
+        elif data == "act_gecmis_sil":
+            with lock:
+                sent_history.clear()
+            save_state()
+            bot.answer_callback_query(call.id, "Geçmiş silindi.")
+            bot.send_message(call.message.chat.id, "Gönderilen haber geçmişi temizlendi.", reply_markup=build_main_menu())
+        elif data == "help_admin_ekle":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Yeni admin eklemek için yaz:\n<code>/admin_ekle 123456789</code>")
+        elif data == "help_admin_sil":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Admin silmek için yaz:\n<code>/admin_sil 123456789</code>")
+        elif data == "help_duyuru":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Duyuru göndermek için yaz:\n<code>/duyuru Kanal duyuru metni</code>")
+        else:
+            bot.answer_callback_query(call.id)
+    except Exception as e:
+        bot.answer_callback_query(call.id, "Hata oluştu.")
+        bot.send_message(call.message.chat.id, f"Hata: {html.escape(str(e))}")
 
 
 @bot.message_handler(commands=["admin_ekle"])
@@ -325,7 +471,7 @@ def handle_admin_ekle(message):
     with lock:
         admin_ids.add(new_id)
     save_admins()
-    bot.reply_to(message, f"Admin eklendi: <code>{new_id}</code>")
+    bot.reply_to(message, f"Admin eklendi: <code>{new_id}</code>", reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["admin_sil"])
@@ -343,40 +489,21 @@ def handle_admin_sil(message):
     with lock:
         admin_ids.discard(target_id)
     save_admins()
-    bot.reply_to(message, f"Admin silindi: <code>{target_id}</code>")
+    bot.reply_to(message, f"Admin silindi: <code>{target_id}</code>", reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["adminler"])
 def handle_adminler(message):
     if not is_admin(message.from_user.id):
         return
-    with lock:
-        items = sorted(admin_ids)
-    lines = ["<b>Kayıtlı Adminler:</b>"]
-    for idx, aid in enumerate(items, start=1):
-        tag = " (Ana)" if aid == OWNER_ID else ""
-        lines.append(f"{idx}. <code>{html.escape(aid)}</code>{tag}")
-    bot.reply_to(message, "\n".join(lines))
+    bot.reply_to(message, format_admins_text(), reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["durum"])
 def handle_durum(message):
     if not is_admin(message.from_user.id):
         return
-    with lock:
-        a_count = len(admin_ids)
-        s_count = len(seen_ids)
-        last_item = sent_history[-1] if sent_history else None
-    last_str = f"[{last_item['time']}] {last_item['title']}" if last_item else "Henüz yok"
-    msg = (
-        "<b>Bot Durumu:</b>\n"
-        f"• Tarama Aralığı: <code>{POLL_INTERVAL}s</code>\n"
-        f"• Kaynak Sayısı: <code>{len(RSS_URLS)}</code>\n"
-        f"• Admin Sayısı: <code>{a_count}</code>\n"
-        f"• Görülen Kayıt: <code>{s_count}</code>\n"
-        f"• Son Haber: {html.escape(last_str)}"
-    )
-    bot.reply_to(message, msg)
+    bot.reply_to(message, format_status_text(), reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["tara"])
@@ -385,7 +512,7 @@ def handle_tara(message):
         return
     try:
         added = poll_once()
-        bot.reply_to(message, f"Tarama tamamlandı. Yeni gönderilen haber: <b>{added}</b>")
+        bot.reply_to(message, f"Tarama tamamlandı. Yeni gönderilen haber: <b>{added}</b>", reply_markup=build_main_menu())
     except Exception as e:
         bot.reply_to(message, f"Tarama hatası: {e}")
 
@@ -400,10 +527,10 @@ def handle_duyuru(message):
         return
     duyuru_text = parts[1].strip()
     target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-    bot.send_message(target, html.escape(duyuru_text)[:4000], disable_web_page_preview=True)
+    bot.send_message(target, format_bold_html(duyuru_text, 4000), disable_web_page_preview=True)
     record_history(duyuru_text, "")
     save_state()
-    bot.reply_to(message, "Duyuru kanala gönderildi.")
+    bot.reply_to(message, "Duyuru kanala gönderildi.", reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["gecmis_sil"])
@@ -413,30 +540,14 @@ def handle_gecmis_sil(message):
     with lock:
         sent_history.clear()
     save_state()
-    bot.reply_to(message, "Gönderilen haber geçmişi temizlendi.")
+    bot.reply_to(message, "Gönderilen haber geçmişi temizlendi.", reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["liste"])
 def handle_liste(message):
     if not is_admin(message.from_user.id):
         return
-    with lock:
-        items = list(sent_history[-15:])
-    if not items:
-        bot.reply_to(message, "Henüz kayıtlı gönderilmiş haber yok.")
-        return
-
-    lines = ["<b>Son Gönderilen Haberler:</b>"]
-    for idx, item in enumerate(reversed(items), start=1):
-        t = html.escape(item.get("time", ""))
-        title = html.escape(item.get("title", ""))
-        link = (item.get("link") or "").strip()
-        if link.startswith("http"):
-            lines.append(f"{idx}. [{t}] {title}\n{html.escape(link)}")
-        else:
-            lines.append(f"{idx}. [{t}] {title}")
-
-    bot.reply_to(message, "\n\n".join(lines)[:4000], disable_web_page_preview=True)
+    bot.reply_to(message, format_history_text(), disable_web_page_preview=True, reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["test"])
@@ -444,16 +555,8 @@ def handle_test(message):
     if not is_admin(message.from_user.id):
         return
     try:
-        feed = feedparser.parse(RSS_URLS[0])
-        if not feed.entries:
-            bot.reply_to(message, "Feed boş döndü.")
-            return
-        entry = feed.entries[0]
-        text = clean_text(entry.get("title") or entry.get("summary") or "")
-        target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-        send_media_or_text(target, text, entry, track_history=True)
-        save_state()
-        bot.reply_to(message, "Test mesajı kanala gönderildi.")
+        res = run_test_send()
+        bot.reply_to(message, html.escape(res), reply_markup=build_main_menu())
     except Exception as e:
         bot.reply_to(message, f"Hata: {e}")
 
@@ -471,4 +574,4 @@ if __name__ == "__main__":
     threading.Thread(target=poll_loop, daemon=True).start()
     threading.Thread(target=run_bot_polling, daemon=True).start()
     port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    app.run(hos

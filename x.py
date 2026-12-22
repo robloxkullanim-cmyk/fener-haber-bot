@@ -35,6 +35,19 @@ admin_ids = set()
 lock = threading.Lock()
 TR_TZ = timezone(timedelta(hours=3))
 
+# Mathematical Bold Sans mapping for ASCII letters & digits (keeps Turkish diacritics intact)
+BOLD_SANS_MAP = {}
+for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+    BOLD_SANS_MAP[ch] = chr(0x1D5D4 + i)
+for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
+    BOLD_SANS_MAP[ch] = chr(0x1D5EE + i)
+for i, ch in enumerate("0123456789"):
+    BOLD_SANS_MAP[ch] = chr(0x1D7EC + i)
+
+
+def to_styled_font(text: str) -> str:
+    return "".join(BOLD_SANS_MAP.get(c, c) for c in (text or ""))
+
 
 def is_admin(user_id) -> bool:
     uid = str(user_id).strip()
@@ -45,23 +58,23 @@ def is_admin(user_id) -> bool:
 def build_main_menu() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
-        InlineKeyboardButton("🔄 Şimdi Tara", callback_data="act_tara"),
-        InlineKeyboardButton("📰 Son Haberler", callback_data="act_liste"),
+        InlineKeyboardButton("🔄 Şimdi Tara (/tara)", callback_data="act_tara"),
+        InlineKeyboardButton("📰 Son Haberler (/liste)", callback_data="act_liste"),
     )
     kb.add(
-        InlineKeyboardButton("📊 Durum", callback_data="act_durum"),
-        InlineKeyboardButton("🧪 Test Gönder", callback_data="act_test"),
+        InlineKeyboardButton("📊 Durum (/durum)", callback_data="act_durum"),
+        InlineKeyboardButton("🧪 Test Gönder (/test)", callback_data="act_test"),
     )
     kb.add(
-        InlineKeyboardButton("👥 Adminler", callback_data="act_adminler"),
-        InlineKeyboardButton("🗑️ Geçmişi Sil", callback_data="act_gecmis_sil"),
+        InlineKeyboardButton("👥 Adminler (/adminler)", callback_data="act_adminler"),
+        InlineKeyboardButton("🗑️ Geçmişi Sil (/gecmis_sil)", callback_data="act_gecmis_sil"),
     )
     kb.add(
-        InlineKeyboardButton("➕ Admin Ekle", callback_data="help_admin_ekle"),
-        InlineKeyboardButton("➖ Admin Sil", callback_data="help_admin_sil"),
+        InlineKeyboardButton("➕ Admin Ekle (/admin_ekle)", callback_data="help_admin_ekle"),
+        InlineKeyboardButton("➖ Admin Sil (/admin_sil)", callback_data="help_admin_sil"),
     )
     kb.add(
-        InlineKeyboardButton("📢 Duyuru Gönder", callback_data="help_duyuru"),
+        InlineKeyboardButton("📢 Duyuru Gönder (/duyuru)", callback_data="help_duyuru"),
     )
     return kb
 
@@ -150,15 +163,17 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def format_bold_html(text: str, max_len: int) -> str:
+def format_news_html(text: str, max_len: int) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
     overhead = len("<b></b>")
-    escaped = html.escape(cleaned)
+    styled = to_styled_font(cleaned)
+    escaped = html.escape(styled)
     while len(escaped) + overhead > max_len and len(cleaned) > 1:
         cleaned = cleaned[:-1].rstrip()
-        escaped = html.escape(cleaned)
+        styled = to_styled_font(cleaned)
+        escaped = html.escape(styled)
     return f"<b>{escaped}</b>"
 
 
@@ -255,8 +270,8 @@ def send_media_or_text(target, text: str, entry, track_history: bool = True):
     media_type, media_url = extract_media_url(entry)
     print("EXTRACTED MEDIA:", media_type, media_url)
 
-    caption_html = format_bold_html(text, 1024) if text else None
-    msg_html = format_bold_html(text, 4000) if text else ""
+    caption_html = format_news_html(text, 1024) if text else None
+    msg_html = format_news_html(text, 4000) if text else ""
 
     sent = False
     if media_type and media_url:
@@ -409,7 +424,7 @@ def health():
 def handle_menu(message):
     if not is_admin(message.from_user.id):
         return
-    bot.reply_to(message, "<b>Kontrol Menüsü:</b>", reply_markup=build_main_menu())
+    bot.reply_to(message, "<b>Komut Menüsü:</b>", reply_markup=build_main_menu())
 
 
 @bot.callback_query_handler(func=lambda call: True)
@@ -527,7 +542,7 @@ def handle_duyuru(message):
         return
     duyuru_text = parts[1].strip()
     target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-    bot.send_message(target, format_bold_html(duyuru_text, 4000), disable_web_page_preview=True)
+    bot.send_message(target, format_news_html(duyuru_text, 4000), disable_web_page_preview=True)
     record_history(duyuru_text, "")
     save_state()
     bot.reply_to(message, "Duyuru kanala gönderildi.", reply_markup=build_main_menu())
@@ -553,25 +568,4 @@ def handle_liste(message):
 @bot.message_handler(commands=["test"])
 def handle_test(message):
     if not is_admin(message.from_user.id):
-        return
-    try:
-        res = run_test_send()
-        bot.reply_to(message, html.escape(res), reply_markup=build_main_menu())
-    except Exception as e:
-        bot.reply_to(message, f"Hata: {e}")
-
-
-def run_bot_polling():
-    while True:
-        try:
-            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
-        except Exception as e:
-            print("BOT POLLING ERR:", e)
-            time.sleep(5)
-
-
-if __name__ == "__main__":
-    threading.Thread(target=poll_loop, daemon=True).start()
-    threading.Thread(target=run_bot_polling, daemon=True).start()
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(hos
+    

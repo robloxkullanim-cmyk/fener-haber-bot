@@ -139,8 +139,6 @@ def save_state():
             json.dump(trimmed_hist, f, ensure_ascii=False)
     except Exception as e:
         print("SAVE STATE ERR:", e)
-
-
 def record_history(text: str, link: str):
     now_str = datetime.now(TR_TZ).strftime("%H:%M")
     clean_preview = " ".join((text or "").split())[:90]
@@ -356,8 +354,6 @@ def poll_loop(bootstrap_only_if_empty=True):
     while True:
         time.sleep(POLL_INTERVAL)
         poll_once()
-
-
 def format_status_text() -> str:
     with lock:
         a_count = len(admin_ids)
@@ -570,4 +566,22 @@ def handle_test(message):
         return
     try:
         res = run_test_send()
-        bot.reply_to(message, html.escape(re
+        bot.reply_to(message, html.escape(res), reply_markup=build_main_menu())
+    except Exception as e:
+        bot.reply_to(message, f"Hata: {html.escape(str(e))}")
+
+
+def run_bot_polling():
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=30)
+        except Exception as e:
+            print("BOT POLLING ERR:", e)
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=poll_loop, daemon=True).start()
+    threading.Thread(target=run_bot_polling, daemon=True).start()
+    port = int(os.environ.get("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)

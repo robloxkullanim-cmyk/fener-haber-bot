@@ -35,7 +35,6 @@ admin_ids = set()
 lock = threading.Lock()
 TR_TZ = timezone(timedelta(hours=3))
 
-# Mathematical Bold Sans mapping for ASCII letters & digits (keeps Turkish diacritics intact)
 BOLD_SANS_MAP = {}
 for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
     BOLD_SANS_MAP[ch] = chr(0x1D5D4 + i)
@@ -568,4 +567,7 @@ def handle_liste(message):
 @bot.message_handler(commands=["test"])
 def handle_test(message):
     if not is_admin(message.from_user.id):
-    
+        return
+    try:
+        res = run_test_send()
+        bot.reply_to(message, html.escape(re

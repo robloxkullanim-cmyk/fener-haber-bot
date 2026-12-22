@@ -58,65 +58,91 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def log_entry_debug(entry):
-    try:
-        links_info = [
-            (l.get("rel"), l.get("type"), l.get("href"))
-            for l in (entry.get("links") or [])
-        ]
-        print("DEBUG TITLE:", repr(entry.get("title", "")[:120]))
-        print("DEBUG LINKS:", links_info)
-        print("DEBUG SUMMARY:", repr((entry.get("summary") or "")[:400]))
-    except Exception as e:
-        print("DEBUG ERR:", e)
+def find_media_in_text_blob(blob: str) -> tuple[str, str]:
+    if not blob:
+        return "", ""
+    decoded = html.unescape(blob)
+
+    # Önce doğrudan medya uzantılı URL'ler
+    for u in re.findall(r'https?://[^\s"\'<>\\]+', decoded):
+        low = u.lower()
+        if ".mp4" in low or "video.twimg.com" in low:
+            return "video", u
+        if any(ext in low for ext in (".jpg", ".jpeg", ".png", ".webp")) or "pbs.twimg.com/media" in low:
+            return "photo", u
+
+    # Sonra img / video / source src değerleri
+    for src in re.findall(r'<(?:img|video|source)[^>]+src=["\']([^"\']+)["\']', decoded, flags=re.I):
+        u = src.strip()
+        low = u.lower()
+        if ".mp4" in low or "video" in low:
+            return "video", u
+        if u.startswith("http"):
+            return "photo", u
+
+    return "", ""
 
 
 def extract_media_url(entry) -> tuple[str, str]:
-    candidates = []
-
+    # 1. entry links / enclosures / media_content
     for link_obj in entry.get("links", []) or []:
         href = (link_obj.get("href") or "").strip()
         mime = (link_obj.get("type") or "").lower()
         if href:
-            candidates.append((href, mime))
+            low = href.lower()
+            if ".mp4" in low or "video" in mime:
+                return "video", href
+            if any(ext in low for ext in (".jpg", ".jpeg", ".png", ".webp")) or "image" in mime:
+                return "photo", href
 
     for media_obj in entry.get("media_content", []) or []:
         url = (media_obj.get("url") or "").strip()
         mime = (media_obj.get("type") or "").lower()
         if url:
-            candidates.append((url, mime))
+            if ".mp4" in url.lower() or "video" in mime:
+                return "video", url
+            return "photo", url
 
-    raw_blobs = [
+    # 2. entry summary / description / content
+    blobs = [
         entry.get("summary", "") or "",
         entry.get("description", "") or "",
     ]
-    for blob in raw_blobs:
-        for src in re.findall(r'<(?:img|video|source)[^>]+src=["\']([^"\']+)["\']', blob, flags=re.I):
-            candidates.append((html.unescape(src.strip()), ""))
-        for u in re.findall(r'https?://[^\s"\'<>]+', html.unescape(blob)):
-            low = u.lower()
-            if any(ext in low for ext in (".mp4", ".jpg", ".jpeg", ".png", ".webp")):
-                candidates.append((u, ""))
+    for c in entry.get("content", []) or []:
+        if isinstance(c, dict) and c.get("value"):
+            blobs.append(c["value"])
 
-    for url, mime in candidates:
-        low = url.lower()
-        if ".mp4" in low or "video" in mime:
-            return "video", url
-        if any(ext in low for ext in (".jpg", ".jpeg", ".png", ".webp")) or "image" in mime:
-            return "photo", url
+    for blob in blobs:
+        m_type, m_url = find_media_in_text_blob(blob)
+        if m_type and m_url:
+            return m_type, m_url
+
+    # 3. entry linki bir RSSHub/proxy/web sayfasıysa sayfa kaynağında medya ara
+    entry_link = (entry.get("link") or "").strip()
+    if entry_link.startswith("http"):
+        try:
+            r = requests.get(entry_link, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and r.text:
+                m_type, m_url = find_media_in_text_blob(r.text)
+                if m_type and m_url:
+                    return m_type, m_url
+        except Exception as e:
+            print("ENTRY PAGE FETCH ERR:", e)
 
     return "", ""
 
 
 def send_media_or_text(target, text: str, entry):
-    log_entry_debug(entry)
+    print("ENTRY LINK:", repr(entry.get("link", "")))
+    print("ENTRY SUMMARY:", repr((entry.get("summary") or "")[:300]))
+
     media_type, media_url = extract_media_url(entry)
     print("EXTRACTED MEDIA:", media_type, media_url)
 
     if media_type and media_url:
         try:
             resp = requests.get(media_url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
-            print("MEDIA DOWNLOAD STATUS:", resp.status_code, "BYTES:", len(resp.content))
+            print("MEDIA STATUS:", resp.status_code, "BYTES:", len(resp.content))
             if resp.status_code == 200 and resp.content:
                 suffix = ".mp4" if media_type == "video" else ".jpg"
                 with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:

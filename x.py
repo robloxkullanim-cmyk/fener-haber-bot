@@ -35,18 +35,6 @@ admin_ids = set()
 lock = threading.Lock()
 TR_TZ = timezone(timedelta(hours=3))
 
-BOLD_SANS_MAP = {}
-for i, ch in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
-    BOLD_SANS_MAP[ch] = chr(0x1D5D4 + i)
-for i, ch in enumerate("abcdefghijklmnopqrstuvwxyz"):
-    BOLD_SANS_MAP[ch] = chr(0x1D5EE + i)
-for i, ch in enumerate("0123456789"):
-    BOLD_SANS_MAP[ch] = chr(0x1D7EC + i)
-
-
-def to_styled_font(text: str) -> str:
-    return "".join(BOLD_SANS_MAP.get(c, c) for c in (text or ""))
-
 
 def is_admin(user_id) -> bool:
     uid = str(user_id).strip()
@@ -160,17 +148,15 @@ def clean_text(raw: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
-def format_news_html(text: str, max_len: int) -> str:
+def format_bold_html(text: str, max_len: int) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
     overhead = len("<b></b>")
-    styled = to_styled_font(cleaned)
-    escaped = html.escape(styled)
+    escaped = html.escape(cleaned)
     while len(escaped) + overhead > max_len and len(cleaned) > 1:
         cleaned = cleaned[:-1].rstrip()
-        styled = to_styled_font(cleaned)
-        escaped = html.escape(styled)
+        escaped = html.escape(cleaned)
     return f"<b>{escaped}</b>"
 
 
@@ -267,8 +253,8 @@ def send_media_or_text(target, text: str, entry, track_history: bool = True):
     media_type, media_url = extract_media_url(entry)
     print("EXTRACTED MEDIA:", media_type, media_url)
 
-    caption_html = format_news_html(text, 1024) if text else None
-    msg_html = format_news_html(text, 4000) if text else ""
+    caption_html = format_bold_html(text, 1024) if text else None
+    msg_html = format_bold_html(text, 4000) if text else ""
 
     sent = False
     if media_type and media_url:
@@ -537,7 +523,7 @@ def handle_duyuru(message):
         return
     duyuru_text = parts[1].strip()
     target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-    bot.send_message(target, format_news_html(duyuru_text, 4000), disable_web_page_preview=True)
+    bot.send_message(target, format_bold_html(duyuru_text, 4000), disable_web_page_preview=True)
     record_history(duyuru_text, "")
     save_state()
     bot.reply_to(message, "Duyuru kanala gönderildi.", reply_markup=build_main_menu())

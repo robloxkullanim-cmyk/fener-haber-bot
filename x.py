@@ -16,11 +16,13 @@ BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 CHANNEL_ID = os.environ["CHANNEL_ID"].strip()
 OWNER_ID = os.environ.get("ADMIN_ID", "8169536869").strip()
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "120"))
+RSSHUB_BASE = os.environ.get("RSSHUB_BASE", "https://rsshub-fb-qiyr.onrender.com").strip().rstrip("/")
 
-RSS_URLS = [
-    "https://rsshub-fb-qiyr.onrender.com/twitter/user/Fenerbahce",
-    "https://rsshub-fb-qiyr.onrender.com/twitter/user/FenerAjansOrg",
+DEFAULT_RSS_URLS = [
+    f"{RSSHUB_BASE}/twitter/user/Fenerbahce",
+    f"{RSSHUB_BASE}/twitter/user/FenerAjansOrg",
 ]
+RSS_URLS = list(DEFAULT_RSS_URLS)
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
@@ -28,6 +30,7 @@ app = Flask(__name__)
 SEEN_FILE = "seen_ids.json"
 HISTORY_FILE = "sent_history.json"
 ADMINS_FILE = "admins.json"
+SOURCES_FILE = "rss_urls.json"
 
 seen_ids = set()
 sent_history = []
@@ -49,8 +52,16 @@ def build_main_menu() -> InlineKeyboardMarkup:
         InlineKeyboardButton("📰 Son Haberler (/liste)", callback_data="act_liste"),
     )
     kb.add(
-        InlineKeyboardButton("📊 Durum (/durum)", callback_data="act_durum"),
+        InlineKeyboardButton("📋 Son 10 X (/x_son)", callback_data="act_x_son"),
         InlineKeyboardButton("🧪 Test Gönder (/test)", callback_data="act_test"),
+    )
+    kb.add(
+        InlineKeyboardButton("📊 Durum (/durum)", callback_data="act_durum"),
+        InlineKeyboardButton("📡 Kaynaklar (/kaynaklar)", callback_data="act_kaynaklar"),
+    )
+    kb.add(
+        InlineKeyboardButton("➕ Kaynak Ekle (/kaynak_ekle)", callback_data="help_kaynak_ekle"),
+        InlineKeyboardButton("➖ Kaynak Sil (/kaynak_sil)", callback_data="help_kaynak_sil"),
     )
     kb.add(
         InlineKeyboardButton("👥 Adminler (/adminler)", callback_data="act_adminler"),
@@ -61,9 +72,49 @@ def build_main_menu() -> InlineKeyboardMarkup:
         InlineKeyboardButton("➖ Admin Sil (/admin_sil)", callback_data="help_admin_sil"),
     )
     kb.add(
-        InlineKeyboardButton("📢 Duyuru Gönder (/duyuru)", callback_data="help_duyuru"),
+        InlineKeyboardButton("📢 Duyuru (/duyuru)", callback_data="help_duyuru"),
     )
     return kb
+
+
+def normalize_source_url(raw_input: str) -> str:
+    cleaned = (raw_input or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("http://") or cleaned.startswith("https://"):
+        return cleaned
+    handle = cleaned.lstrip("@").strip().strip("/")
+    if not handle:
+        return ""
+    return f"{RSSHUB_BASE}/twitter/user/{handle}"
+
+
+def load_sources():
+    global RSS_URLS
+    merged = list(DEFAULT_RSS_URLS)
+    if os.path.exists(SOURCES_FILE):
+        try:
+            with open(SOURCES_FILE, "r", encoding="utf-8") as f:
+                sdata = json.load(f)
+                if isinstance(sdata, list):
+                    for item in sdata:
+                        norm = normalize_source_url(str(item))
+                        if norm and norm not in merged:
+                            merged.append(norm)
+        except Exception as e:
+            print("LOAD SOURCES ERR:", e)
+    with lock:
+        RSS_URLS = merged
+
+
+def save_sources():
+    try:
+        with lock:
+            items = list(RSS_URLS)
+        with open(SOURCES_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+    except Exception as e:
+        print("SAVE SOURCES ERR:", e)
 
 
 def load_state():
@@ -84,6 +135,8 @@ def load_state():
                                 admin_ids.add(s)
         except Exception as e:
             print("LOAD ADMINS ERR:", e)
+
+    load_sources()
 
     if os.path.exists(SEEN_FILE):
         try:
@@ -144,7 +197,6 @@ def clean_text(raw: str) -> str:
     text = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
-    text = re.sub(r"https?://\S+", "", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
@@ -309,7 +361,9 @@ def send_entry(entry):
 
 def poll_once():
     new_count = 0
-    for url in RSS_URLS:
+    with lock:
+        current_urls = list(RSS_URLS)
+    for url in current_urls:
         try:
             feed = feedparser.parse(url)
             entries = list(reversed(feed.entries[:5]))
@@ -324,8 +378,11 @@ def poll_once():
 def poll_loop(bootstrap_only_if_empty=True):
     load_state()
 
+    with lock:
+        current_urls = list(RSS_URLS)
+
     if bootstrap_only_if_empty and not seen_ids:
-        for url in RSS_URLS:
+        for url in current_urls:
             try:
                 feed = feedparser.parse(url)
                 for entry in feed.entries[:10]:
@@ -344,16 +401,28 @@ def format_status_text() -> str:
     with lock:
         a_count = len(admin_ids)
         s_count = len(seen_ids)
+        k_count = len(RSS_URLS)
         last_item = sent_history[-1] if sent_history else None
     last_str = f"[{last_item['time']}] {last_item['title']}" if last_item else "Henüz yok"
     return (
         "<b>Bot Durumu:</b>\n"
         f"• Tarama Aralığı: <code>{POLL_INTERVAL}s</code>\n"
-        f"• Kaynak Sayısı: <code>{len(RSS_URLS)}</code>\n"
+        f"• Kaynak Sayısı: <code>{k_count}</code>\n"
         f"• Admin Sayısı: <code>{a_count}</code>\n"
         f"• Görülen Kayıt: <code>{s_count}</code>\n"
         f"• Son Haber: {html.escape(last_str)}"
     )
+
+
+def format_sources_text() -> str:
+    with lock:
+        items = list(RSS_URLS)
+    if not items:
+        return "Kayıtlı kaynak bulunmuyor."
+    lines = ["<b>Aktif Kaynaklar:</b>"]
+    for idx, src in enumerate(items, start=1):
+        lines.append(f"{idx}. <code>{html.escape(src)}</code>")
+    return "\n".join(lines)[:4000]
 
 
 def format_history_text() -> str:
@@ -383,11 +452,30 @@ def format_admins_text() -> str:
     return "\n".join(lines)
 
 
+def fetch_latest_x_entries(limit: int = 10):
+    with lock:
+        src_url = RSS_URLS[0] if RSS_URLS else DEFAULT_RSS_URLS[0]
+    feed = feedparser.parse(src_url)
+    return list((feed.entries or [])[:limit])
+
+
+def format_latest_x_text(limit: int = 10) -> str:
+    entries = fetch_latest_x_entries(limit)
+    if not entries:
+        return "X kaynağından kayıt alınamadı."
+    lines = [f"<b>Son {len(entries)} X Haberi (Test İçin):</b>"]
+    for idx, entry in enumerate(entries, start=1):
+        raw_title = clean_text(entry.get("title") or entry.get("summary") or "")
+        preview = " ".join(raw_title.split())[:85] or "(Medya / Başlıksız)"
+        lines.append(f"<b>{idx}.</b> {html.escape(preview)}\nGönder: <code>/x_at {idx}</code>")
+    return "\n\n".join(lines)[:4000]
+
+
 def run_test_send() -> str:
-    feed = feedparser.parse(RSS_URLS[0])
-    if not feed.entries:
+    entries = fetch_latest_x_entries(1)
+    if not entries:
         return "Feed boş döndü."
-    entry = feed.entries[0]
+    entry = entries[0]
     text = clean_text(entry.get("title") or entry.get("summary") or "")
     target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
     send_media_or_text(target, text, entry, track_history=True)
@@ -423,6 +511,9 @@ def handle_callback(call):
         elif data == "act_liste":
             bot.answer_callback_query(call.id)
             bot.send_message(call.message.chat.id, format_history_text(), disable_web_page_preview=True, reply_markup=build_main_menu())
+        elif data == "act_x_son":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_latest_x_text(10), disable_web_page_preview=True, reply_markup=build_main_menu())
         elif data == "act_durum":
             bot.answer_callback_query(call.id)
             bot.send_message(call.message.chat.id, format_status_text(), reply_markup=build_main_menu())
@@ -430,6 +521,15 @@ def handle_callback(call):
             res = run_test_send()
             bot.answer_callback_query(call.id, "Test tamamlandı.")
             bot.send_message(call.message.chat.id, html.escape(res), reply_markup=build_main_menu())
+        elif data == "act_kaynaklar":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, format_sources_text(), disable_web_page_preview=True, reply_markup=build_main_menu())
+        elif data == "help_kaynak_ekle":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Yeni X kaynağı eklemek için yaz:\n<code>/kaynak_ekle KullaniciAdi</code>")
+        elif data == "help_kaynak_sil":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Kaynak silmek için yaz:\n<code>/kaynak_sil KullaniciAdi</code>")
         elif data == "act_adminler":
             bot.answer_callback_query(call.id)
             bot.send_message(call.message.chat.id, format_admins_text(), reply_markup=build_main_menu())
@@ -453,6 +553,96 @@ def handle_callback(call):
     except Exception as e:
         bot.answer_callback_query(call.id, "Hata oluştu.")
         bot.send_message(call.message.chat.id, f"Hata: {html.escape(str(e))}")
+
+
+@bot.message_handler(commands=["x_son"])
+def handle_x_son(message):
+    if not is_admin(message.from_user.id):
+        return
+    try:
+        bot.reply_to(
+            message,
+            format_latest_x_text(10),
+            disable_web_page_preview=True,
+            reply_markup=build_main_menu(),
+        )
+    except Exception as e:
+        bot.reply_to(message, f"Liste hatası: {html.escape(str(e))}")
+
+
+@bot.message_handler(commands=["x_at"])
+def handle_x_at(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        bot.reply_to(message, "Kullanım: <code>/x_at 1</code> (1-10 arası numara gir)")
+        return
+    num = int(parts[1].strip())
+    entries = fetch_latest_x_entries(10)
+    if not entries or num < 1 or num > len(entries):
+        bot.reply_to(message, f"1 ile {max(1, len(entries))} arasında bir numara gir.")
+        return
+    try:
+        entry = entries[num - 1]
+        text = clean_text(entry.get("title") or entry.get("summary") or "")
+        target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
+        send_media_or_text(target, text, entry, track_history=False)
+        bot.reply_to(message, f"<b>{num}.</b> haber test olarak kanala gönderildi.", reply_markup=build_main_menu())
+    except Exception as e:
+        bot.reply_to(message, f"Gönderim hatası: {html.escape(str(e))}")
+
+
+@bot.message_handler(commands=["kaynak_ekle"])
+def handle_kaynak_ekle(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.reply_to(message, "Kullanım: <code>/kaynak_ekle KullaniciAdi</code>")
+        return
+    new_url = normalize_source_url(parts[1])
+    if not new_url:
+        bot.reply_to(message, "Geçerli bir kullanıcı adı veya bağlantı gir.")
+        return
+    with lock:
+        if new_url in RSS_URLS:
+            bot.reply_to(message, "Bu kaynak zaten listede ekli.", reply_markup=build_main_menu())
+            return
+        RSS_URLS.append(new_url)
+    save_sources()
+    bot.reply_to(message, f"Kaynak eklendi:\n<code>{html.escape(new_url)}</code>", reply_markup=build_main_menu())
+
+
+@bot.message_handler(commands=["kaynak_sil"])
+def handle_kaynak_sil(message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        bot.reply_to(message, "Kullanım: <code>/kaynak_sil KullaniciAdi</code>")
+        return
+    target_url = normalize_source_url(parts[1])
+    raw_query = parts[1].strip().lstrip("@").lower()
+    removed = None
+    with lock:
+        for u in list(RSS_URLS):
+            if u == target_url or u.lower().endswith(f"/{raw_query}"):
+                RSS_URLS.remove(u)
+                removed = u
+                break
+    if removed:
+        save_sources()
+        bot.reply_to(message, f"Kaynak silindi:\n<code>{html.escape(removed)}</code>", reply_markup=build_main_menu())
+    else:
+        bot.reply_to(message, "Eşleşen kaynak bulunamadı.", reply_markup=build_main_menu())
+
+
+@bot.message_handler(commands=["kaynaklar"])
+def handle_kaynaklar(message):
+    if not is_admin(message.from_user.id):
+        return
+    bot.reply_to(message, format_sources_text(), disable_web_page_preview=True, reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["admin_ekle"])

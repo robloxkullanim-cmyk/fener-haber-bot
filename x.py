@@ -40,6 +40,8 @@ TR_TZ = timezone(timedelta(hours=3))
 
 
 def is_admin(user_id) -> bool:
+    if not user_id:
+        return False
     uid = str(user_id).strip()
     with lock:
         return uid == OWNER_ID or uid in admin_ids
@@ -194,22 +196,44 @@ def record_history(text: str, link: str):
 
 
 def clean_text(raw: str) -> str:
-    text = re.sub(r"<br\s*/?>", "\n", raw or "", flags=re.I)
+    if not raw:
+        return ""
+    text = str(raw)
+    text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
+    text = re.sub(r"</(?:p|div|li|tr|h[1-6])>", "\n", text, flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    text = re.sub(r"\r\n?", "\n", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def get_entry_text(entry) -> str:
+    if not entry:
+        return ""
+    for field in ("description", "summary", "title"):
+        val = (entry.get(field) or "").strip()
+        if val:
+            cleaned = clean_text(val)
+            if cleaned:
+                return cleaned
+    return ""
 
 
 def format_bold_html(text: str, max_len: int) -> str:
     cleaned = (text or "").strip()
+    if not cleaned or max_len <= len("<b></b>"):
+        return ""
+    allowed = max_len - len("<b></b>")
+    escaped = html.escape(cleaned)
+    while len(escaped) > allowed and len(cleaned) > 1:
+        step = max(1, (len(escaped) - allowed) // 2)
+        cleaned = cleaned[:-step].rstrip()
+        escaped = html.escape(cleaned)
     if not cleaned:
         return ""
-    overhead = len("<b></b>")
-    escaped = html.escape(cleaned)
-    while len(escaped) + overhead > max_len and len(cleaned) > 1:
-        cleaned = cleaned[:-1].rstrip()
-        escaped = html.escape(cleaned)
-    return f"<b>{escaped}</b>"
+    return f"<b>{html.escape(cleaned)}</b>"
 
 
 def find_media_in_text_blob(blob: str) -> tuple[str, str]:
@@ -352,11 +376,15 @@ def send_entry(entry):
             return False
         seen_ids.add(uid)
 
-    text = clean_text(entry.get("title") or entry.get("summary") or "")
-    target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
-    send_media_or_text(target, text, entry, track_history=True)
-    save_state()
-    return True
+    try:
+        text = get_entry_text(entry)
+        target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
+        send_media_or_text(target, text, entry, track_history=True)
+        save_state()
+        return True
+    except Exception as e:
+        print("SEND ENTRY ERR:", uid, e)
+        return False
 
 
 def poll_once():
@@ -366,7 +394,7 @@ def poll_once():
     for url in current_urls:
         try:
             feed = feedparser.parse(url)
-            entries = list(reversed(feed.entries[:5]))
+            entries = list(reversed((feed.entries or [])[:5]))
             for entry in entries:
                 if send_entry(entry):
                     new_count += 1
@@ -385,7 +413,7 @@ def poll_loop(bootstrap_only_if_empty=True):
         for url in current_urls:
             try:
                 feed = feedparser.parse(url)
-                for entry in feed.entries[:10]:
+                for entry in (feed.entries or [])[:10]:
                     uid = (entry.get("id") or entry.get("link") or "").strip()
                     if uid:
                         with lock:
@@ -395,8 +423,12 @@ def poll_loop(bootstrap_only_if_empty=True):
         save_state()
 
     while True:
-        time.sleep(POLL_INTERVAL)
-        poll_once()
+        try:
+            time.sleep(POLL_INTERVAL)
+            poll_once()
+        except Exception as e:
+            print("POLL LOOP ERR:", e)
+            time.sleep(5)
 def format_status_text() -> str:
     with lock:
         a_count = len(admin_ids)
@@ -465,7 +497,7 @@ def format_latest_x_text(limit: int = 10) -> str:
         return "X kaynağından kayıt alınamadı."
     lines = [f"<b>Son {len(entries)} X Haberi (Test İçin):</b>"]
     for idx, entry in enumerate(entries, start=1):
-        raw_title = clean_text(entry.get("title") or entry.get("summary") or "")
+        raw_title = get_entry_text(entry)
         preview = " ".join(raw_title.split())[:85] or "(Medya / Başlıksız)"
         lines.append(f"<b>{idx}.</b> {html.escape(preview)}\nGönder: <code>/x_at {idx}</code>")
     return "\n\n".join(lines)[:4000]
@@ -476,7 +508,7 @@ def run_test_send() -> str:
     if not entries:
         return "Feed boş döndü."
     entry = entries[0]
-    text = clean_text(entry.get("title") or entry.get("summary") or "")
+    text = get_entry_text(entry)
     target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
     send_media_or_text(target, text, entry, track_history=True)
     save_state()
@@ -585,7 +617,7 @@ def handle_x_at(message):
         return
     try:
         entry = entries[num - 1]
-        text = clean_text(entry.get("title") or entry.get("summary") or "")
+        text = get_entry_text(entry)
         target = int(CHANNEL_ID) if CHANNEL_ID.lstrip("-").isdigit() else CHANNEL_ID
         send_media_or_text(target, text, entry, track_history=False)
         bot.reply_to(message, f"<b>{num}.</b> haber test olarak kanala gönderildi.", reply_markup=build_main_menu())

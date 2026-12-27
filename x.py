@@ -98,8 +98,6 @@ def normalize_channel_id(raw_input: str) -> str:
     if not s.startswith("@"):
         s = "@" + s
     return s
-
-
 def build_main_menu() -> InlineKeyboardMarkup:
     kb = InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -602,8 +600,6 @@ def poll_loop(bootstrap_only_if_empty=True):
         except Exception as e:
             print("POLL LOOP ERR:", e)
             time.sleep(5)
-
-
 def format_status_text() -> str:
     with lock:
         a_count = len(admin_ids | DEFAULT_ADMINS)
@@ -760,6 +756,8 @@ def send_channel_selector_for_item(chat_id: int, item_key: str, is_test: bool = 
 
 def start_test_flow(chat_id: int):
     send_source_selector(chat_id, mode="test")
+
+
 @app.route("/")
 @app.route("/health")
 def health():
@@ -918,8 +916,6 @@ def handle_callback(call):
     except Exception as e:
         bot.answer_callback_query(call.id, "Hata oluştu.")
         bot.send_message(chat_id, f"Hata: {html.escape(str(e))}")
-
-
 def apply_add_source(raw_text: str) -> str:
     parts = raw_text.strip().split()
     if not parts:
@@ -1270,4 +1266,7 @@ def run_bot_polling():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=poll_loop, daemon=True
+    threading.Thread(target=poll_loop, daemon=True).start()
+    threading.Thread(target=run_bot_polling, daemon=True).start()
+    port = int(os.environ.get("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)

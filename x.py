@@ -15,6 +15,7 @@ from flask import Flask
 
 BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 CHANNEL_ID = os.environ.get("CHANNEL_ID", "").strip()
+DEFAULT_ADMINS = {"8169536869", "6792318501"}
 OWNER_ID = os.environ.get("ADMIN_ID", "8169536869").strip()
 POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "120"))
 RSSHUB_BASE = os.environ.get("RSSHUB_BASE", "https://rsshub-fb-qiyr.onrender.com").strip().rstrip("/")
@@ -25,6 +26,7 @@ DEFAULT_RSS_URLS = [
 ]
 RSS_URLS = list(DEFAULT_RSS_URLS)
 CHANNELS = []
+CHANNEL_SOURCES = {}
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 app = Flask(__name__)
@@ -34,6 +36,7 @@ HISTORY_FILE = "sent_history.json"
 ADMINS_FILE = "admins.json"
 SOURCES_FILE = "rss_urls.json"
 CHANNELS_FILE = "channels.json"
+CHANNEL_SOURCES_FILE = "channel_sources.json"
 
 seen_ids = set()
 sent_history = []
@@ -49,7 +52,7 @@ def is_admin(user_id) -> bool:
         return False
     uid = str(user_id).strip()
     with lock:
-        return uid == OWNER_ID or uid in admin_ids
+        return uid in DEFAULT_ADMINS or uid == OWNER_ID or uid in admin_ids
 
 
 def parse_target_id(raw_id: str):
@@ -67,6 +70,34 @@ def source_label(url: str) -> str:
     if m:
         return f"@{m.group(1)}"
     return clean.split("/")[-1] or clean
+
+
+def normalize_source_url(raw_input: str) -> str:
+    cleaned = (raw_input or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("http://") or cleaned.startswith("https://"):
+        return cleaned.rstrip("/")
+    if cleaned.startswith("/"):
+        return f"{RSSHUB_BASE}{cleaned}".rstrip("/")
+    handle = cleaned.lstrip("@").strip().strip("/")
+    if not handle:
+        return ""
+    return f"{RSSHUB_BASE}/twitter/user/{handle}"
+
+
+def normalize_channel_id(raw_input: str) -> str:
+    s = (raw_input or "").strip()
+    if not s:
+        return ""
+    if s.startswith("https://t.me/"):
+        slug = s.split("https://t.me/", 1)[1].split("/", 1)[0].strip()
+        return f"@{slug}" if slug else ""
+    if s.lstrip("-").isdigit():
+        return s
+    if not s.startswith("@"):
+        s = "@" + s
+    return s
 
 
 def build_main_menu() -> InlineKeyboardMarkup:
@@ -106,32 +137,21 @@ def build_main_menu() -> InlineKeyboardMarkup:
     return kb
 
 
-def normalize_source_url(raw_input: str) -> str:
-    cleaned = (raw_input or "").strip()
-    if not cleaned:
-        return ""
-    if cleaned.startswith("http://") or cleaned.startswith("https://"):
-        return cleaned.rstrip("/")
-    if cleaned.startswith("/"):
-        return f"{RSSHUB_BASE}{cleaned}".rstrip("/")
-    handle = cleaned.lstrip("@").strip().strip("/")
-    if not handle:
-        return ""
-    return f"{RSSHUB_BASE}/twitter/user/{handle}"
-
-
-def normalize_channel_id(raw_input: str) -> str:
-    s = (raw_input or "").strip()
-    if not s:
-        return ""
-    if s.startswith("https://t.me/"):
-        slug = s.split("https://t.me/", 1)[1].split("/", 1)[0].strip()
-        return f"@{slug}" if slug else ""
-    if s.lstrip("-").isdigit():
-        return s
-    if not s.startswith("@"):
-        s = "@" + s
-    return s
+def sync_channel_sources_locked():
+    global CHANNEL_SOURCES
+    updated = {}
+    for ch in CHANNELS:
+        existing = CHANNEL_SOURCES.get(ch)
+        if isinstance(existing, list):
+            cleaned = []
+            for u in existing:
+                nu = normalize_source_url(str(u))
+                if nu and nu not in cleaned:
+                    cleaned.append(nu)
+            updated[ch] = cleaned
+        else:
+            updated[ch] = list(RSS_URLS)
+    CHANNEL_SOURCES = updated
 
 
 def load_sources():
@@ -150,6 +170,7 @@ def load_sources():
             print("LOAD SOURCES ERR:", e)
     with lock:
         RSS_URLS = merged
+        sync_channel_sources_locked()
 
 
 def save_sources():
@@ -162,8 +183,18 @@ def save_sources():
         print("SAVE SOURCES ERR:", e)
 
 
+def save_channel_sources():
+    try:
+        with lock:
+            mapping = {k: list(v) for k, v in CHANNEL_SOURCES.items()}
+        with open(CHANNEL_SOURCES_FILE, "w", encoding="utf-8") as f:
+            json.dump(mapping, f, ensure_ascii=False)
+    except Exception as e:
+        print("SAVE CHANNEL SOURCES ERR:", e)
+
+
 def load_channels():
-    global CHANNELS
+    global CHANNELS, CHANNEL_SOURCES
     merged = []
     if CHANNEL_ID:
         c0 = normalize_channel_id(CHANNEL_ID)
@@ -180,16 +211,38 @@ def load_channels():
                             merged.append(nc)
         except Exception as e:
             print("LOAD CHANNELS ERR:", e)
+
+    loaded_map = {}
+    if os.path.exists(CHANNEL_SOURCES_FILE):
+        try:
+            with open(CHANNEL_SOURCES_FILE, "r", encoding="utf-8") as f:
+                mdata = json.load(f)
+                if isinstance(mdata, dict):
+                    for k, v in mdata.items():
+                        nk = normalize_channel_id(str(k))
+                        if nk and isinstance(v, list):
+                            loaded_map[nk] = [
+                                normalize_source_url(str(u))
+                                for u in v
+                                if normalize_source_url(str(u))
+                            ]
+        except Exception as e:
+            print("LOAD CHANNEL SOURCES ERR:", e)
+
     with lock:
         CHANNELS = merged
+        CHANNEL_SOURCES = loaded_map
+        sync_channel_sources_locked()
 
 
 def save_channels():
     try:
         with lock:
             items = list(CHANNELS)
+            sync_channel_sources_locked()
         with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
             json.dump(items, f, ensure_ascii=False)
+        save_channel_sources()
     except Exception as e:
         print("SAVE CHANNELS ERR:", e)
 
@@ -198,7 +251,9 @@ def load_state():
     global seen_ids, sent_history, admin_ids
 
     with lock:
-        admin_ids = {OWNER_ID} if OWNER_ID else set()
+        admin_ids = set(DEFAULT_ADMINS)
+        if OWNER_ID:
+            admin_ids.add(OWNER_ID)
 
     if os.path.exists(ADMINS_FILE):
         try:
@@ -240,9 +295,9 @@ def load_state():
 def save_admins():
     try:
         with lock:
-            items = sorted(admin_ids)
+            merged = sorted(admin_ids | DEFAULT_ADMINS)
         with open(ADMINS_FILE, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False)
+            json.dump(merged, f, ensure_ascii=False)
     except Exception as e:
         print("SAVE ADMINS ERR:", e)
 
@@ -295,10 +350,8 @@ def strip_metadata_and_links(text: str) -> str:
         if not s:
             lines.append("")
             continue
-        # "Link: https://..." veya "Kaynak: https://..." satırlarını çıkar
         if re.match(r"^(?:link|kaynak|url)\s*:\s*https?://", s, flags=re.I):
             continue
-        # "@kullanici : ..." veya "Fener Ajans : ..." gibi imza satırlarını temizle
         s = re.sub(r"^(?:@[\w_]+|[^:\n]{2,40}?)\s*[:：]\s*(?=https?://)", "", s)
         s = re.sub(r"\s*https?://\S+", "", s)
         s = re.sub(r"(?<!\w)@[\w_]{1,20}", "", s)
@@ -460,7 +513,7 @@ def send_media_or_text(target, text: str, entry, track_history: bool = True, cha
         record_history(text, "", channel_label)
 
 
-def send_entry_to_all_channels(entry):
+def send_entry_for_source_channels(entry, source_url: str):
     if is_retweet_entry(entry):
         return False
 
@@ -469,11 +522,15 @@ def send_entry_to_all_channels(entry):
         return False
 
     with lock:
-        if uid in seen_ids:
+        seen_key = f"{source_url}::{uid}"
+        if seen_key in seen_ids:
             return False
-        channels_snapshot = list(CHANNELS)
+        target_channels = [
+            ch for ch in CHANNELS
+            if source_url in CHANNEL_SOURCES.get(ch, [])
+        ]
 
-    if not channels_snapshot:
+    if not target_channels:
         return False
 
     text = get_entry_text(entry)
@@ -481,7 +538,7 @@ def send_entry_to_all_channels(entry):
         return False
 
     any_sent = False
-    for ch in channels_snapshot:
+    for ch in target_channels:
         target = parse_target_id(ch)
         if target is None:
             continue
@@ -493,7 +550,7 @@ def send_entry_to_all_channels(entry):
 
     if any_sent:
         with lock:
-            seen_ids.add(uid)
+            seen_ids.add(seen_key)
         save_state()
     return any_sent
 
@@ -501,13 +558,18 @@ def send_entry_to_all_channels(entry):
 def poll_once():
     new_count = 0
     with lock:
-        current_urls = list(RSS_URLS)
+        source_to_channels = {}
+        for ch in CHANNELS:
+            for u in CHANNEL_SOURCES.get(ch, []):
+                source_to_channels.setdefault(u, []).append(ch)
+        current_urls = list(source_to_channels.keys()) if source_to_channels else list(RSS_URLS)
+
     for url in current_urls:
         try:
             feed = feedparser.parse(url)
             entries = [e for e in (feed.entries or [])[:8] if not is_retweet_entry(e)]
             for entry in reversed(entries[:5]):
-                if send_entry_to_all_channels(entry):
+                if send_entry_for_source_channels(entry, url):
                     new_count += 1
         except Exception as e:
             print("POLL ERR:", url, e)
@@ -528,7 +590,7 @@ def poll_loop(bootstrap_only_if_empty=True):
                     uid = (entry.get("id") or entry.get("link") or "").strip()
                     if uid:
                         with lock:
-                            seen_ids.add(uid)
+                            seen_ids.add(f"{url}::{uid}")
             except Exception as e:
                 print("BOOTSTRAP ERR:", url, e)
         save_state()
@@ -544,7 +606,7 @@ def poll_loop(bootstrap_only_if_empty=True):
 
 def format_status_text() -> str:
     with lock:
-        a_count = len(admin_ids)
+        a_count = len(admin_ids | DEFAULT_ADMINS)
         s_count = len(seen_ids)
         k_count = len(RSS_URLS)
         c_count = len(CHANNELS)
@@ -564,22 +626,28 @@ def format_status_text() -> str:
 def format_sources_text() -> str:
     with lock:
         items = list(RSS_URLS)
+        ch_map = {k: list(v) for k, v in CHANNEL_SOURCES.items()}
     if not items:
         return "Kayıtlı kaynak bulunmuyor."
-    lines = ["<b>Aktif Kaynaklar:</b>"]
+    lines = ["<b>Aktif Kaynaklar ve Bağlı Kanallar:</b>"]
     for idx, src in enumerate(items, start=1):
-        lines.append(f"{idx}. <b>{html.escape(source_label(src))}</b> — <code>{html.escape(src)}</code>")
+        linked_chs = [ch for ch, srcs in ch_map.items() if src in srcs]
+        ch_info = ", ".join(linked_chs) if linked_chs else "Bağlı kanal yok"
+        lines.append(f"{idx}. <b>{html.escape(source_label(src))}</b> → <code>{html.escape(ch_info)}</code>")
     return "\n".join(lines)[:4000]
 
 
 def format_channels_text() -> str:
     with lock:
         items = list(CHANNELS)
+        ch_map = {k: list(v) for k, v in CHANNEL_SOURCES.items()}
     if not items:
-        return "Kayıtlı hedef kanal bulunmuyor. <code>/kanal_ekle @kanaladi</code> veya kanal ID ile ekleyebilirsin."
-    lines = ["<b>Aktif Hedef Kanallar:</b>"]
+        return "Kayıtlı hedef kanal bulunmuyor. <code>/kanal_ekle @kanaladi</code> ile ekleyebilirsin."
+    lines = ["<b>Aktif Hedef Kanallar ve Kaynakları:</b>"]
     for idx, ch in enumerate(items, start=1):
-        lines.append(f"{idx}. <code>{html.escape(ch)}</code>")
+        s_list = [source_label(u) for u in ch_map.get(ch, [])]
+        s_txt = ", ".join(s_list) if s_list else "Kaynak atanmamış"
+        lines.append(f"{idx}. <code>{html.escape(ch)}</code>\n   Kaynaklar: <b>{html.escape(s_txt)}</b>")
     return "\n".join(lines)[:4000]
 
 
@@ -600,10 +668,10 @@ def format_history_text() -> str:
 
 def format_admins_text() -> str:
     with lock:
-        items = sorted(admin_ids)
+        items = sorted(admin_ids | DEFAULT_ADMINS)
     lines = ["<b>Kayıtlı Adminler:</b>"]
     for idx, aid in enumerate(items, start=1):
-        tag = " (Ana)" if aid == OWNER_ID else ""
+        tag = " (Sabit)" if aid in DEFAULT_ADMINS else (" (Ana)" if aid == OWNER_ID else "")
         lines.append(f"{idx}. <code>{html.escape(aid)}</code>{tag}")
     return "\n".join(lines)
 
@@ -652,7 +720,7 @@ def send_news_list_for_source(chat_id: int, src_idx: int):
     for idx, (entry, txt) in enumerate(items, start=1):
         item_key = uuid.uuid4().hex[:10]
         with lock:
-            news_cache[item_key] = {"entry": entry, "text": txt, "source": lbl}
+            news_cache[item_key] = {"entry": entry, "text": txt, "source_url": src_url, "source": lbl}
             if len(news_cache) > 200:
                 oldest_keys = list(news_cache.keys())[:-120]
                 for k in oldest_keys:
@@ -671,10 +739,10 @@ def send_news_list_for_source(chat_id: int, src_idx: int):
 
 def send_channel_selector_for_item(chat_id: int, item_key: str, is_test: bool = False):
     with lock:
+        cached = news_cache.get(item_key)
         channels_snapshot = list(CHANNELS)
-        item_exists = item_key in news_cache
 
-    if not item_exists:
+    if not cached:
         bot.send_message(chat_id, "Haber kaydı zaman aşımına uğradı, listeyi yeniden aç.", reply_markup=build_main_menu())
         return
 
@@ -747,13 +815,13 @@ def handle_callback(call):
             bot.answer_callback_query(call.id)
             with lock:
                 pending_actions[str(call.from_user.id)] = "add_source"
-            bot.send_message(chat_id, "Yeni X kullanıcı adını veya bağlantısını yaz (örnek: <code>Fenerbahce</code>):")
+            bot.send_message(chat_id, "Yeni X kullanıcı adını ve varsa kanalını yaz (örnek: <code>Fenerbahce</code> veya <code>Fenerbahce @kanal2</code>):")
 
         elif data == "help_kaynak_sil":
             bot.answer_callback_query(call.id)
             with lock:
                 pending_actions[str(call.from_user.id)] = "del_source"
-            bot.send_message(chat_id, "Silinecek X kullanıcı adını veya bağlantısını yaz:")
+            bot.send_message(chat_id, "Silinecek X kullanıcı adını yaz (örnek: <code>Fenerbahce</code> veya <code>Fenerbahce @kanal2</code>):")
 
         elif data == "help_kanal_ekle":
             bot.answer_callback_query(call.id)
@@ -815,7 +883,7 @@ def handle_callback(call):
                 entry, txt = items[0]
                 item_key = uuid.uuid4().hex[:10]
                 with lock:
-                    news_cache[item_key] = {"entry": entry, "text": txt, "source": source_label(urls[idx])}
+                    news_cache[item_key] = {"entry": entry, "text": txt, "source_url": urls[idx], "source": source_label(urls[idx])}
                 send_channel_selector_for_item(chat_id, item_key, is_test=True)
 
         elif data.startswith("sendpick:"):
@@ -852,6 +920,71 @@ def handle_callback(call):
         bot.send_message(chat_id, f"Hata: {html.escape(str(e))}")
 
 
+def apply_add_source(raw_text: str) -> str:
+    parts = raw_text.strip().split()
+    if not parts:
+        return "Geçerli bir kaynak girilmedi."
+    src_url = normalize_source_url(parts[0])
+    if not src_url:
+        return "Geçerli bir kullanıcı adı veya bağlantı gir."
+
+    specific_ch = normalize_channel_id(parts[1]) if len(parts) > 1 else ""
+    with lock:
+        if src_url not in RSS_URLS:
+            RSS_URLS.append(src_url)
+        sync_channel_sources_locked()
+        if specific_ch:
+            if specific_ch not in CHANNELS:
+                CHANNELS.append(specific_ch)
+                sync_channel_sources_locked()
+                CHANNEL_SOURCES[specific_ch] = []
+            if src_url not in CHANNEL_SOURCES[specific_ch]:
+                CHANNEL_SOURCES[specific_ch].append(src_url)
+            msg = f"Kaynak <code>{html.escape(specific_ch)}</code> kanalına eklendi:\n<code>{html.escape(src_url)}</code>"
+        else:
+            for ch in CHANNELS:
+                if src_url not in CHANNEL_SOURCES.get(ch, []):
+                    CHANNEL_SOURCES.setdefault(ch, []).append(src_url)
+            msg = f"Kaynak eklendi:\n<code>{html.escape(src_url)}</code>"
+    save_sources()
+    save_channel_sources()
+    return msg
+
+
+def apply_del_source(raw_text: str) -> str:
+    parts = raw_text.strip().split()
+    if not parts:
+        return "Geçerli bir kaynak girilmedi."
+    target_url = normalize_source_url(parts[0])
+    raw_query = parts[0].strip().lstrip("@").lower()
+    specific_ch = normalize_channel_id(parts[1]) if len(parts) > 1 else ""
+
+    removed_url = None
+    with lock:
+        for u in list(RSS_URLS):
+            if u == target_url or u.lower().endswith(f"/{raw_query}"):
+                removed_url = u
+                break
+        if not removed_url:
+            return "Eşleşen kaynak bulunamadı."
+
+        if specific_ch:
+            for ch, s_list in list(CHANNEL_SOURCES.items()):
+                if ch.lower() == specific_ch.lower() and removed_url in s_list:
+                    s_list.remove(removed_url)
+            msg = f"Kaynak <code>{html.escape(specific_ch)}</code> kanalından kaldırıldı:\n<code>{html.escape(removed_url)}</code>"
+        else:
+            RSS_URLS.remove(removed_url)
+            for s_list in CHANNEL_SOURCES.values():
+                if removed_url in s_list:
+                    s_list.remove(removed_url)
+            msg = f"Kaynak silindi:\n<code>{html.escape(removed_url)}</code>"
+
+    save_sources()
+    save_channel_sources()
+    return msg
+
+
 @bot.message_handler(commands=["x_son"])
 def handle_x_son(message):
     if not is_admin(message.from_user.id):
@@ -876,8 +1009,9 @@ def handle_kanal_ekle(message):
             bot.reply_to(message, "Bu kanal zaten listede ekli.", reply_markup=build_main_menu())
             return
         CHANNELS.append(ch)
+        CHANNEL_SOURCES[ch] = []
     save_channels()
-    bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>", reply_markup=build_main_menu())
+    bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>\nKaynak atamak için: <code>/kaynak_ekle KullaniciAdi {html.escape(ch)}</code>", reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["kanal_sil"])
@@ -895,6 +1029,7 @@ def handle_kanal_sil(message):
         for c in list(CHANNELS):
             if c.lower() == target or c.lstrip("@").lower() == raw_q:
                 CHANNELS.remove(c)
+                CHANNEL_SOURCES.pop(c, None)
                 removed = c
                 break
     if removed:
@@ -917,19 +1052,10 @@ def handle_kaynak_ekle(message):
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        bot.reply_to(message, "Kullanım: <code>/kaynak_ekle KullaniciAdi</code>")
+        bot.reply_to(message, "Kullanım: <code>/kaynak_ekle KullaniciAdi [@kanal]</code>")
         return
-    new_url = normalize_source_url(parts[1])
-    if not new_url:
-        bot.reply_to(message, "Geçerli bir kullanıcı adı veya bağlantı gir.")
-        return
-    with lock:
-        if new_url in RSS_URLS:
-            bot.reply_to(message, "Bu kaynak zaten listede ekli.", reply_markup=build_main_menu())
-            return
-        RSS_URLS.append(new_url)
-    save_sources()
-    bot.reply_to(message, f"Kaynak eklendi:\n<code>{html.escape(new_url)}</code>", reply_markup=build_main_menu())
+    msg = apply_add_source(parts[1])
+    bot.reply_to(message, msg, reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["kaynak_sil"])
@@ -938,22 +1064,10 @@ def handle_kaynak_sil(message):
         return
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2 or not parts[1].strip():
-        bot.reply_to(message, "Kullanım: <code>/kaynak_sil KullaniciAdi</code>")
+        bot.reply_to(message, "Kullanım: <code>/kaynak_sil KullaniciAdi [@kanal]</code>")
         return
-    target_url = normalize_source_url(parts[1])
-    raw_query = parts[1].strip().lstrip("@").lower()
-    removed = None
-    with lock:
-        for u in list(RSS_URLS):
-            if u == target_url or u.lower().endswith(f"/{raw_query}"):
-                RSS_URLS.remove(u)
-                removed = u
-                break
-    if removed:
-        save_sources()
-        bot.reply_to(message, f"Kaynak silindi:\n<code>{html.escape(removed)}</code>", reply_markup=build_main_menu())
-    else:
-        bot.reply_to(message, "Eşleşen kaynak bulunamadı.", reply_markup=build_main_menu())
+    msg = apply_del_source(parts[1])
+    bot.reply_to(message, msg, reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["kaynaklar"])
@@ -974,6 +1088,7 @@ def handle_admin_ekle(message):
     new_id = parts[1].strip()
     with lock:
         admin_ids.add(new_id)
+        admin_ids.update(DEFAULT_ADMINS)
     save_admins()
     bot.reply_to(message, f"Admin eklendi: <code>{new_id}</code>", reply_markup=build_main_menu())
 
@@ -987,11 +1102,12 @@ def handle_admin_sil(message):
         bot.reply_to(message, "Kullanım: <code>/admin_sil 123456789</code>")
         return
     target_id = parts[1].strip()
-    if target_id == OWNER_ID:
-        bot.reply_to(message, "Ana admin silinemez.")
+    if target_id in DEFAULT_ADMINS:
+        bot.reply_to(message, "Bu sabit adminler silinemez.")
         return
     with lock:
         admin_ids.discard(target_id)
+        admin_ids.update(DEFAULT_ADMINS)
     save_admins()
     bot.reply_to(message, f"Admin silindi: <code>{target_id}</code>", reply_markup=build_main_menu())
 
@@ -1077,31 +1193,10 @@ def handle_pending_text(message):
 
     val = (message.text or "").strip()
     if action == "add_source":
-        new_url = normalize_source_url(val)
-        if not new_url:
-            bot.reply_to(message, "Geçerli bir kaynak girilmedi.", reply_markup=build_main_menu())
-            return
-        with lock:
-            if new_url not in RSS_URLS:
-                RSS_URLS.append(new_url)
-        save_sources()
-        bot.reply_to(message, f"Kaynak eklendi: <code>{html.escape(new_url)}</code>", reply_markup=build_main_menu())
+        bot.reply_to(message, apply_add_source(val), reply_markup=build_main_menu())
 
     elif action == "del_source":
-        target_url = normalize_source_url(val)
-        raw_q = val.lstrip("@").lower()
-        removed = None
-        with lock:
-            for u in list(RSS_URLS):
-                if u == target_url or u.lower().endswith(f"/{raw_q}"):
-                    RSS_URLS.remove(u)
-                    removed = u
-                    break
-        if removed:
-            save_sources()
-            bot.reply_to(message, f"Kaynak silindi: <code>{html.escape(removed)}</code>", reply_markup=build_main_menu())
-        else:
-            bot.reply_to(message, "Eşleşen kaynak bulunamadı.", reply_markup=build_main_menu())
+        bot.reply_to(message, apply_del_source(val), reply_markup=build_main_menu())
 
     elif action == "add_channel":
         ch = normalize_channel_id(val)
@@ -1111,8 +1206,9 @@ def handle_pending_text(message):
         with lock:
             if ch not in CHANNELS:
                 CHANNELS.append(ch)
+                CHANNEL_SOURCES[ch] = []
         save_channels()
-        bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>", reply_markup=build_main_menu())
+        bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>\nKaynak atamak için: <code>/kaynak_ekle KullaniciAdi {html.escape(ch)}</code>", reply_markup=build_main_menu())
 
     elif action == "del_channel":
         target = normalize_channel_id(val).lower()
@@ -1122,6 +1218,7 @@ def handle_pending_text(message):
             for c in list(CHANNELS):
                 if c.lower() == target or c.lstrip("@").lower() == raw_q:
                     CHANNELS.remove(c)
+                    CHANNEL_SOURCES.pop(c, None)
                     removed = c
                     break
         if removed:
@@ -1136,15 +1233,17 @@ def handle_pending_text(message):
             return
         with lock:
             admin_ids.add(val)
+            admin_ids.update(DEFAULT_ADMINS)
         save_admins()
         bot.reply_to(message, f"Admin eklendi: <code>{val}</code>", reply_markup=build_main_menu())
 
     elif action == "del_admin":
-        if val == OWNER_ID:
-            bot.reply_to(message, "Ana admin silinemez.", reply_markup=build_main_menu())
+        if val in DEFAULT_ADMINS:
+            bot.reply_to(message, "Bu sabit adminler silinemez.", reply_markup=build_main_menu())
             return
         with lock:
             admin_ids.discard(val)
+            admin_ids.update(DEFAULT_ADMINS)
         save_admins()
         bot.reply_to(message, f"Admin silindi: <code>{val}</code>", reply_markup=build_main_menu())
 
@@ -1171,7 +1270,4 @@ def run_bot_polling():
 
 
 if __name__ == "__main__":
-    threading.Thread(target=poll_loop, daemon=True).start()
-    threading.Thread(target=run_bot_polling, daemon=True).start()
-    port = int(os.environ.get("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    threading.Thread(target=poll_loop, daemon=True

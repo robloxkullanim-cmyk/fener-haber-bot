@@ -138,7 +138,7 @@ def build_main_menu() -> InlineKeyboardMarkup:
 def sync_channel_sources_locked():
     global CHANNEL_SOURCES
     updated = {}
-    for ch in CHANNELS:
+    for idx, ch in enumerate(CHANNELS):
         existing = CHANNEL_SOURCES.get(ch)
         if isinstance(existing, list):
             cleaned = []
@@ -148,7 +148,8 @@ def sync_channel_sources_locked():
                     cleaned.append(nu)
             updated[ch] = cleaned
         else:
-            updated[ch] = list(RSS_URLS)
+            # İlk (ana) kanal varsayılan kaynaklarla başlar; diğer kanallar boş başlayıp ayrı yönetilir
+            updated[ch] = list(RSS_URLS) if idx == 0 else []
     CHANNEL_SOURCES = updated
 
 
@@ -560,7 +561,7 @@ def poll_once():
         for ch in CHANNELS:
             for u in CHANNEL_SOURCES.get(ch, []):
                 source_to_channels.setdefault(u, []).append(ch)
-        current_urls = list(source_to_channels.keys()) if source_to_channels else list(RSS_URLS)
+        current_urls = list(source_to_channels.keys())
 
     for url in current_urls:
         try:
@@ -639,11 +640,12 @@ def format_channels_text() -> str:
         ch_map = {k: list(v) for k, v in CHANNEL_SOURCES.items()}
     if not items:
         return "Kayıtlı hedef kanal bulunmuyor. <code>/kanal_ekle @kanaladi</code> ile ekleyebilirsin."
-    lines = ["<b>Aktif Hedef Kanallar ve Kaynakları:</b>"]
+    lines = ["<b>Kanallar ve Ayrı Kaynakları:</b>"]
     for idx, ch in enumerate(items, start=1):
+        role_tag = " [Ana Kanal]" if idx == 1 else f" [{idx}. Kanal]"
         s_list = [source_label(u) for u in ch_map.get(ch, [])]
         s_txt = ", ".join(s_list) if s_list else "Kaynak atanmamış"
-        lines.append(f"{idx}. <code>{html.escape(ch)}</code>\n   Kaynaklar: <b>{html.escape(s_txt)}</b>")
+        lines.append(f"{idx}. <code>{html.escape(ch)}</code>{role_tag}\n   Kaynaklar: <b>{html.escape(s_txt)}</b>")
     return "\n".join(lines)[:4000]
 
 
@@ -813,13 +815,13 @@ def handle_callback(call):
             bot.answer_callback_query(call.id)
             with lock:
                 pending_actions[str(call.from_user.id)] = "add_source"
-            bot.send_message(chat_id, "Yeni X kullanıcı adını ve varsa kanalını yaz (örnek: <code>Fenerbahce</code> veya <code>Fenerbahce @kanal2</code>):")
+            bot.send_message(chat_id, "Yeni X kullanıcı adını ve kanalını yaz (örnek: <code>Fenerbahce @kanal2</code>):")
 
         elif data == "help_kaynak_sil":
             bot.answer_callback_query(call.id)
             with lock:
                 pending_actions[str(call.from_user.id)] = "del_source"
-            bot.send_message(chat_id, "Silinecek X kullanıcı adını yaz (örnek: <code>Fenerbahce</code> veya <code>Fenerbahce @kanal2</code>):")
+            bot.send_message(chat_id, "Silinecek X kullanıcı adını ve kanalını yaz (örnek: <code>Fenerbahce @kanal2</code>):")
 
         elif data == "help_kanal_ekle":
             bot.answer_callback_query(call.id)
@@ -936,12 +938,15 @@ def apply_add_source(raw_text: str) -> str:
                 CHANNEL_SOURCES[specific_ch] = []
             if src_url not in CHANNEL_SOURCES[specific_ch]:
                 CHANNEL_SOURCES[specific_ch].append(src_url)
-            msg = f"Kaynak <code>{html.escape(specific_ch)}</code> kanalına eklendi:\n<code>{html.escape(src_url)}</code>"
+            msg = f"Kaynak yalnızca <code>{html.escape(specific_ch)}</code> kanalına eklendi:\n<code>{html.escape(src_url)}</code>"
         else:
-            for ch in CHANNELS:
-                if src_url not in CHANNEL_SOURCES.get(ch, []):
-                    CHANNEL_SOURCES.setdefault(ch, []).append(src_url)
-            msg = f"Kaynak eklendi:\n<code>{html.escape(src_url)}</code>"
+            if CHANNELS:
+                first_ch = CHANNELS[0]
+                if src_url not in CHANNEL_SOURCES.get(first_ch, []):
+                    CHANNEL_SOURCES.setdefault(first_ch, []).append(src_url)
+                msg = f"Kaynak ana kanal (<code>{html.escape(first_ch)}</code>) listesine eklendi:\n<code>{html.escape(src_url)}</code>"
+            else:
+                msg = f"Kaynak havuza eklendi:\n<code>{html.escape(src_url)}</code>"
     save_sources()
     save_channel_sources()
     return msg
@@ -1007,7 +1012,7 @@ def handle_kanal_ekle(message):
         CHANNELS.append(ch)
         CHANNEL_SOURCES[ch] = []
     save_channels()
-    bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>\nKaynak atamak için: <code>/kaynak_ekle KullaniciAdi {html.escape(ch)}</code>", reply_markup=build_main_menu())
+    bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>\nKendi kaynağını eklemek için: <code>/kaynak_ekle KullaniciAdi {html.escape(ch)}</code>", reply_markup=build_main_menu())
 
 
 @bot.message_handler(commands=["kanal_sil"])
@@ -1204,7 +1209,7 @@ def handle_pending_text(message):
                 CHANNELS.append(ch)
                 CHANNEL_SOURCES[ch] = []
         save_channels()
-        bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>\nKaynak atamak için: <code>/kaynak_ekle KullaniciAdi {html.escape(ch)}</code>", reply_markup=build_main_menu())
+        bot.reply_to(message, f"Kanal eklendi: <code>{html.escape(ch)}</code>\nKendi kaynağını eklemek için: <code>/kaynak_ekle KullaniciAdi {html.escape(ch)}</code>", reply_markup=build_main_menu())
 
     elif action == "del_channel":
         target = normalize_channel_id(val).lower()

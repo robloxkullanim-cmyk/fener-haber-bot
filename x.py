@@ -4,6 +4,7 @@ import time
 import json
 import html
 import uuid
+import hashlib
 import tempfile
 import threading
 from datetime import datetime, timezone, timedelta
@@ -39,6 +40,7 @@ CHANNELS_FILE = "channels.json"
 CHANNEL_SOURCES_FILE = "channel_sources.json"
 
 seen_ids = set()
+recent_text_hashes = []
 sent_history = []
 admin_ids = set()
 pending_actions = {}
@@ -148,7 +150,6 @@ def sync_channel_sources_locked():
                     cleaned.append(nu)
             updated[ch] = cleaned
         else:
-            # İlk (ana) kanal varsayılan kaynaklarla başlar; diğer kanallar boş başlayıp ayrı yönetilir
             updated[ch] = list(RSS_URLS) if idx == 0 else []
     CHANNEL_SOURCES = updated
 
@@ -232,18 +233,6 @@ def load_channels():
         CHANNELS = merged
         CHANNEL_SOURCES = loaded_map
         sync_channel_sources_locked()
-
-
-def save_channels():
-    try:
-        with lock:
-            items = list(CHANNELS)
-            sync_channel_sources_locked()
-        with open(CHANNELS_FILE, "w", encoding="utf-8") as f:
-            json.dump(items, f, ensure_ascii=False)
-        save_channel_sources()
-    except Exception as e:
-        print("SAVE CHANNELS ERR:", e)
 
 
 def load_state():
@@ -335,9 +324,24 @@ def is_retweet_entry(entry) -> bool:
         return True
     if re.match(r"^(?:RT\s+@|Retweeted\b|Yeniden gönderdi\b)", desc, flags=re.I):
         return True
-    if "retweet" in desc.lower() and ("<div class=\"rsshub-quote\"" in desc.lower() or "rt @" in desc.lower()):
+    if "retweet" in desc.lower() and ("rsshub-quote" in desc.lower() or "rt @" in desc.lower()):
         return True
     return False
+
+
+def strip_quote_blocks_html(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    cleaned = str(raw_html)
+    # RSSHub alıntı/yanıt kutularını çıkar
+    cleaned = re.sub(
+        r'<(?:div|blockquote)[^>]*class=["\'][^"\']*(?:quote|reply|retweet)[^"\']*["\'][^>]*>.*?</(?:div|blockquote)>',
+        "",
+        cleaned,
+        flags=re.I | re.S,
+    )
+    cleaned = re.sub(r"<blockquote[^>]*>.*?</blockquote>", "", cleaned, flags=re.I | re.S)
+    return cleaned
 
 
 def strip_metadata_and_links(text: str) -> str:
@@ -349,7 +353,7 @@ def strip_metadata_and_links(text: str) -> str:
         if not s:
             lines.append("")
             continue
-        if re.match(r"^(?:link|kaynak|url)\s*:\s*https?://", s, flags=re.I):
+        if re.match(r"^(?:link|kaynak|url|alıntı|quote)\s*:\s*", s, flags=re.I):
             continue
         s = re.sub(r"^(?:@[\w_]+|[^:\n]{2,40}?)\s*[:：]\s*(?=https?://)", "", s)
         s = re.sub(r"\s*https?://\S+", "", s)
@@ -366,14 +370,43 @@ def strip_metadata_and_links(text: str) -> str:
 def clean_text(raw: str) -> str:
     if not raw:
         return ""
-    text = str(raw)
+    text = strip_quote_blocks_html(raw)
     text = re.sub(r"<br\s*/?>", "\n", text, flags=re.I)
     text = re.sub(r"</(?:p|div|li|tr|h[1-6])>", "\n", text, flags=re.I)
     text = re.sub(r"<[^>]+>", "", text)
     text = html.unescape(text)
     text = re.sub(r"\r\n?", "\n", text)
+
+    # Eğer mesajda alıntılanan eski metin satır/blok halinde kalmışsa son kısmı önceliklendir
+    parts = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    if len(parts) >= 2 and len(parts[-1]) >= 25:
+        first_norm = re.sub(r"\W+", "", parts[0].lower())
+        last_norm = re.sub(r"\W+", "", parts[-1].lower())
+        if first_norm and first_norm in last_norm:
+            text = parts[-1]
+
     text = strip_metadata_and_links(text)
     return text.strip()
+
+
+def text_fingerprint(text: str) -> str:
+    norm = re.sub(r"[^\w\s]", "", (text or "").lower())
+    norm = re.sub(r"\s+", " ", norm).strip()
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def is_duplicate_content(text: str, channel: str) -> bool:
+    fp = text_fingerprint(text)
+    if not fp:
+        return False
+    key = f"{channel}:{fp}"
+    with lock:
+        if key in recent_text_hashes:
+            return True
+        recent_text_hashes.append(key)
+        if len(recent_text_hashes) > 250:
+            del recent_text_hashes[:-250]
+    return False
 
 
 def get_entry_text(entry) -> str:
@@ -538,6 +571,8 @@ def send_entry_for_source_channels(entry, source_url: str):
 
     any_sent = False
     for ch in target_channels:
+        if is_duplicate_content(text, ch):
+            continue
         target = parse_target_id(ch)
         if target is None:
             continue
@@ -842,6 +877,7 @@ def handle_callback(call):
         elif data == "act_gecmis_sil":
             with lock:
                 sent_history.clear()
+                recent_text_hashes.clear()
             save_state()
             bot.answer_callback_query(call.id, "Geçmiş silindi.")
             bot.send_message(chat_id, "Gönderilen haber geçmişi temizlendi.", reply_markup=build_main_menu())
@@ -1164,6 +1200,7 @@ def handle_gecmis_sil(message):
         return
     with lock:
         sent_history.clear()
+        recent_text_hashes.clear()
     save_state()
     bot.reply_to(message, "Gönderilen haber geçmişi temizlendi.", reply_markup=build_main_menu())
 
